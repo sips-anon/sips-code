@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sips"
+version = "0.1.0"
+description = "SIPS: a shape-in-pose image distance on DINOv2 patch features"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Anonymous" }]
+requires-python = ">=3.9"
+dependencies = ["torch>=2.0", "torchvision>=0.15", "pillow"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.urls]
+Homepage = "https://sips-anon.github.io/sips/"
+Source = "https://github.com/sips-anon/sips-code"
+
+[project.scripts]
+sips = "sips.cli:main"
+
+[tool.setuptools]
+packages = ["sips"]
+
+[tool.setuptools.package-data]
+sips = ["weights/*.pt"]
