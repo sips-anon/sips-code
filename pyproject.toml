@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sips"
-version = "0.2.0"
+version = "0.2.1"
 description = "SIPS: a shape-in-pose image distance on DINOv2 patch features"
 readme = "README.md"
 license = { text = "MIT" }

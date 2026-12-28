@@ -1,7 +1,10 @@
 # SIPS: Shape in Pose, Not Texture
 
 **A geometry-aware image distance on images as sets of feature patches.**
-[Project page](https://sips-anon.github.io/sips/)
+[Project page](https://sips-anon.github.io/sips/) ·
+[Colab notebook](https://colab.research.google.com/github/sips-anon/sips-code/blob/main/notebooks/sips_demo.ipynb)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/sips-anon/sips-code/blob/main/notebooks/sips_demo.ipynb)
 
 SIPS compares what two images show in 3D: a similar shape seen in a similar pose is close, whatever its texture.
 It uses frozen DINOv2 patch features and trains nothing for the task.
@@ -72,6 +75,9 @@ sips query.jpg candidate1.jpg candidate2.jpg   # distance of the query to each c
 
 **Example:** `python examples/example.py` compares a chair with another chair in the same pose and with the same
 chair turned around. SIPS ranks the same-pose chair closer (0.416 against 1.062).
+
+`examples/` also holds the small Pix3D, NAVI and Sketchy image sets the [Colab notebook](notebooks/sips_demo.ipynb) uses.
+They keep the licences of their datasets.
 
 ## How it works
 

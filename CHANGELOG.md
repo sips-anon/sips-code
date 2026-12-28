@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1
+
+- Colab notebook `notebooks/sips_demo.ipynb`: distances, retrieval on Pix3D, NAVI and Sketchy next to DreamSim, the
+  object mask, and SIPS as a loss.
+- Small example image sets for the notebook in `examples/`.
+
 ## 0.2.0
 
 - On CUDA GPUs the distance now runs in a fused Triton kernel: about 5× faster for batches of pairs and 7.5×

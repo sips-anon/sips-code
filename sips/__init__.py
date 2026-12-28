@@ -2,4 +2,4 @@
 from .model import SIPS, chamfer, patch_weights, preprocess, sips
 
 __all__ = ['SIPS', 'sips', 'preprocess', 'chamfer', 'patch_weights']
-__version__ = '0.2.0'
+__version__ = '0.2.1'
