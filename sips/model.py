@@ -19,6 +19,8 @@ from PIL import Image
 from torchvision import transforms
 from torchvision.transforms import functional as TF
 
+from . import kernel
+
 LAM = 2.0
 ALPHA = 1.0
 GRID = 24
@@ -30,10 +32,15 @@ MEAN, STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
 
 # ----------------------------------------------------------------------------------------------- the distance
 
+def grid_pos(grid, device=None):
+    """(G*G, 2) patch centres of a G x G grid in [-1, 1], row-major."""
+    lin = torch.linspace(-1, 1, grid)
+    return torch.stack(torch.meshgrid(lin, lin, indexing='ij'), -1).flatten(0, 1).to(device)
+
+
 def grid_d2(grid, device=None):
     """(G*G, G*G) squared distances between the patch centres of a G x G grid in [-1, 1]."""
-    lin = torch.linspace(-1, 1, grid)
-    pos = torch.stack(torch.meshgrid(lin, lin, indexing='ij'), -1).flatten(0, 1)
+    pos = grid_pos(grid)
     return (torch.cdist(pos, pos) ** 2).to(device)
 
 
@@ -45,19 +52,23 @@ def patch_weights(m, alpha):
     return torch.where(w.sum(-1, keepdim=True) <= 0, torch.full_like(w, 0.5), w)
 
 
-def chamfer(za, ma, zb, mb, alpha=ALPHA, lam=LAM, D2=None):
+def chamfer(za, ma, zb, mb, alpha=ALPHA, lam=LAM, D2=None, pos=None):
     """(B,) SIPS distances between rows a[i] and b[i]; a side with batch 1 is broadcast against the other.
-    za (B, P, C) / zb (B, Q, C) unit patch features, ma (B, P) / mb (B, Q) object fractions, D2 (P, Q) the
-    squared patch-position distances (grid_d2)."""
+    za (B, P, C) / zb (B, Q, C) unit patch features, ma (B, P) / mb (B, Q) object fractions. The position term uses
+    pos (P, 2) patch centres (grid_pos; both sides on the same grid) or D2 (P, Q) their squared distances (grid_d2).
+    With pos on a CUDA device and Triton installed, the fused kernel (sips.kernel) is used."""
     wa, wb = patch_weights(ma, alpha), patch_weights(mb, alpha)
-    S = za.float() @ zb.float().transpose(-1, -2)
-    c = 1 - S
+    if pos is not None and kernel.available(za):
+        return kernel.chamfer_fused(za, wa, zb, wb, pos, lam)
+    if D2 is None and pos is not None:
+        D2 = torch.cdist(pos.float(), pos.float()) ** 2
+    c = 1 - za.float() @ zb.float().transpose(-1, -2)
     if D2 is not None:
         c = c + lam * D2
-    # each patch's cheapest partner on the other side; matching across the weighting's boundary costs more
-    ab = (c * (1 + (wa[:, :, None] - wb[:, None, :]).abs())).min(2).values
-    ba = (c * (1 + (wb[:, None, :] - wa[:, :, None]).abs())).min(1).values
-    return (ab * wa).sum(1) / wa.sum(1) + (ba * wb).sum(1) / wb.sum(1)
+    # each patch's cheapest partner on the other side; matching across the weighting's boundary costs more.
+    # The penalised table is the same for both directions, so it is built once.
+    c = c * (1 + (wa[:, :, None] - wb[:, None, :]).abs())
+    return (c.amin(2) * wa).sum(1) / wa.sum(1) + (c.amin(1) * wb).sum(1) / wb.sum(1)
 
 
 # ----------------------------------------------------------------------------------------------- the model
@@ -93,6 +104,7 @@ class SIPS(nn.Module):
         self.register_buffer('mu', basis['mu'])
         self.register_buffer('V', basis['V'])
         self.register_buffer('D2', grid_d2(grid))
+        self.register_buffer('pos', grid_pos(grid))
         self.prep = transforms.Compose([
             transforms.Resize((INPUT_SIZE, INPUT_SIZE), interpolation=transforms.InterpolationMode.BICUBIC),
             transforms.Normalize(mean=MEAN, std=STD)])
@@ -133,12 +145,14 @@ class SIPS(nn.Module):
     def pair(self, ea, eb, alpha=None, lam=None):
         """(B,) distances between embeddings of matching rows (a side with batch 1 is broadcast)."""
         return chamfer(ea['z'], ea['m'], eb['z'], eb['m'], alpha=self.alpha if alpha is None else alpha,
-                       lam=self.lam if lam is None else lam, D2=self.D2)
+                       lam=self.lam if lam is None else lam, D2=self.D2, pos=self.pos)
 
     @torch.no_grad()
     def matrix(self, eq, ed, alpha=None, lam=None, chunk=128):
         """(nq, nd) distances of every query embedding against every database embedding."""
         nq, nd = len(eq['z']), len(ed['z'])
+        if kernel.available(ed['z']):   # the kernel reads fp16: convert the database once, not once per chunk
+            eq, ed = ({**e, 'z': e['z'].half()} for e in (eq, ed))
         out = torch.empty(nq, nd, device=eq['z'].device)
         for i in range(nq):
             q = {k: v[i:i + 1] for k, v in eq.items()}

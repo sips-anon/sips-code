@@ -51,3 +51,22 @@ def test_full_model_prefers_same_pose():
         far = model(q, preprocess(EX / 'same_chair_turned.jpg'))
         assert model(q, q).abs().item() < 1e-5
     assert near.item() < far.item()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='the fused Triton kernel needs a CUDA GPU')
+def test_fused_kernel_matches_dense():
+    from sips.model import grid_pos
+    from sips import kernel
+    g = torch.Generator(device='cuda').manual_seed(0)
+    za = F.normalize(torch.randn(1, 576, 256, generator=g, device='cuda'), dim=-1)
+    zb = F.normalize(torch.randn(16, 576, 256, generator=g, device='cuda'), dim=-1)
+    ma, mb = torch.rand(1, 576, generator=g, device='cuda'), torch.rand(16, 576, generator=g, device='cuda')
+    assert kernel.available(za)
+    dense = chamfer(za, ma, zb, mb, D2=grid_d2(24, 'cuda'))
+    fused = chamfer(za, ma, zb, mb, pos=grid_pos(24, 'cuda'))
+    assert torch.allclose(dense, fused, rtol=1e-4)
+    x = za.clone().requires_grad_(True)
+    chamfer(x, ma, zb, mb, pos=grid_pos(24, 'cuda')).sum().backward()
+    y = za.clone().requires_grad_(True)
+    chamfer(y, ma, zb, mb, D2=grid_d2(24, 'cuda')).sum().backward()
+    assert torch.allclose(x.grad, y.grad, rtol=1e-3, atol=1e-6)

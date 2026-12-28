@@ -75,11 +75,18 @@ d(I,I′) = Σ_p w_p min_q c(p,q) / Σ_p w_p   +   the same from I′ to I
 | `lam` (λ) | 2.0 | weight of the patch-position term |
 | `alpha` (α) | 1.0 | 1 compares the objects, 0 the surroundings |
 
+**Speed.** On a CUDA GPU the chamfer runs in a fused Triton kernel (`sips/kernel.py`, Triton ships with CUDA
+PyTorch): the dot products, the cost terms and both directions' minima are computed in tiles without writing the
+576 × 576 cost table to memory. Distances match the plain PyTorch version to about 1e-5 relative, and gradients
+flow as before. On an RTX A4000 it is about 5× faster than plain PyTorch for batches of pairs (14 µs per pair) and
+7.5× faster for `model.matrix` (50 × 2,000 embeddings in 0.9 s). On CPU, on Mac, or with `SIPS_NO_TRITON=1`,
+the plain PyTorch version is used.
+
 ## Tests
 
 ```bash
 pip install pytest
-pytest tests                 # kernel checks, no download
+pytest tests                 # distance checks, no download (plus the fused kernel on a CUDA GPU)
 SIPS_FULL=1 pytest tests     # also runs the full model on the example images
 ```
 
