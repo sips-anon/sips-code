@@ -33,9 +33,22 @@ distance = model(img1, img2)
 distance = model(img1, img2, alpha=0)
 ```
 
-`model(a, b)` takes `[0, 1]` image batches `(B, 3, H, W)`, square, any size (`preprocess` resizes to 512 × 512),
-and returns `(B,)` distances; a batch of 1 is broadcast against the other side. It is differentiable in the images,
-so it can be used as a loss.
+`model(a, b)` takes RGB image batches `(B, 3, H, W)` with values in `[0, 1]` and returns `(B,)` distances. Lower
+means more similar, and an image's distance to itself is 0. A batch of 1 is broadcast against the other side.
+
+**Inputs:** images are resized to a square, so a non-square image is squashed, not cropped. Crop it first if its
+aspect ratio matters.
+
+**As a loss:** the model is frozen but differentiable in the images.
+
+```python
+target = preprocess("target.jpg").cuda()
+x = torch.rand(1, 3, 512, 512, device="cuda", requires_grad=True)
+opt = torch.optim.Adam([x], lr=0.01)
+for step in range(200):
+    loss = model(x.clamp(0, 1), target).mean()
+    opt.zero_grad(); loss.backward(); opt.step()
+```
 
 **Retrieval over many images:** embed each image once, then compare embeddings.
 
@@ -48,6 +61,8 @@ with torch.no_grad():
     D = model.matrix(queries, database)        # (n_queries, n_database)
     nearest = D.argmin(1)
 ```
+
+**What does it compare?** `model.mask(img)` shows the object mask that α = 1 weighs.
 
 **Command line:**
 
@@ -75,12 +90,27 @@ d(I,I′) = Σ_p w_p min_q c(p,q) / Σ_p w_p   +   the same from I′ to I
 | `lam` (λ) | 2.0 | weight of the patch-position term |
 | `alpha` (α) | 1.0 | 1 compares the objects, 0 the surroundings |
 
-**Speed.** On a CUDA GPU the chamfer runs in a fused Triton kernel (`sips/kernel.py`, Triton ships with CUDA
-PyTorch): the dot products, the cost terms and both directions' minima are computed in tiles without writing the
-576 × 576 cost table to memory. Distances match the plain PyTorch version to about 1e-5 relative, and gradients
-flow as before. On an RTX A4000 it is about 5× faster than plain PyTorch for batches of pairs (14 µs per pair) and
-7.5× faster for `model.matrix` (50 × 2,000 embeddings in 0.9 s). On CPU, on Mac, or with `SIPS_NO_TRITON=1`,
-the plain PyTorch version is used.
+**Speed.** On a CUDA GPU the comparison runs in a fused Triton kernel, which ships with CUDA builds of PyTorch, so
+there's nothing extra to install. On an RTX A4000 it is about 5× faster than plain PyTorch for batches of pairs
+(14 µs per pair), and 7.5× faster for `model.matrix` (50 × 2,000 embeddings in 0.9 s). Distances match the plain
+version to about 1e-5 relative. On CPU, on Mac, or with `SIPS_NO_TRITON=1`, the plain PyTorch version is used.
+
+## Documentation
+
+The full API reference is in [docs/api.md](docs/api.md). It covers every method with argument and return shapes,
+the distance function, the GPU kernel, environment variables and the command line. The docstrings carry the same
+information, so `help(sips)` and `help(SIPS.embed)` work too.
+
+## Troubleshooting
+
+- **The first call is slow.** It downloads DINOv2 (1.1 GB) into `torch.hub.get_dir()`. Set `TORCH_HOME` to put
+  the cache elsewhere.
+- **Triton fails to compile on the first GPU call.** Triton needs a C compiler (`gcc` or `cc`). Install one, or set
+  `SIPS_NO_TRITON=1` to use the plain PyTorch version.
+- **GPU and CPU give slightly different distances.** On CUDA the backbone runs in bfloat16, which changes
+  distances by about 1e-3.
+- **Out of memory in `model.matrix`.** Lower `chunk`, which defaults to 128, or embed the database in smaller
+  batches and store it in float16.
 
 ## Tests
 

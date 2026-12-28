@@ -11,7 +11,7 @@ def main(argv=None):
     p.add_argument('images', nargs='+', help='the query, then one or more images to compare it with')
     p.add_argument('--lam', type=float, default=LAM, help=f'position weight (default {LAM}, the released setting)')
     p.add_argument('--alpha', type=float, default=ALPHA, help='1 = compare objects (default), 0 = surroundings')
-    p.add_argument('--device', default=None)
+    p.add_argument('--device', default=None, help="'cuda' or 'cpu' (default: CUDA when available)")
     a = p.parse_args(argv)
     if len(a.images) < 2:
         p.error('give a query and at least one image to compare it with')

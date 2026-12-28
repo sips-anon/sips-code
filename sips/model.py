@@ -45,8 +45,8 @@ def grid_d2(grid, device=None):
 
 
 def patch_weights(m, alpha):
-    """w = alpha m + (1 - alpha)(1 - m) of (B, P) object fractions m. An empty mask, or weights that all vanish,
-    count as uniform (w = 0.5) instead of giving 0 / 0."""
+    """Patch weights w = alpha m + (1 - alpha)(1 - m) of object fractions m (B, P) -> (B, P).
+    An empty mask, or weights that all vanish, count as uniform (w = 0.5) instead of giving 0 / 0."""
     m = torch.where(m.sum(-1, keepdim=True) <= 0, torch.full_like(m, 0.5), m)
     w = alpha * m + (1 - alpha) * (1 - m)
     return torch.where(w.sum(-1, keepdim=True) <= 0, torch.full_like(w, 0.5), w)
@@ -91,8 +91,21 @@ def _weights(name):
 
 
 class SIPS(nn.Module):
-    """model(img1, img2) -> (B,) distances of [0, 1] images (B, 3, H, W), square, any size (preprocess gives 512).
-    embed(x) -> {'z', 'm'} once per image and pair / matrix on the embeddings, for retrieval over many images."""
+    """The SIPS distance. Build it with sips(), which also returns the matching preprocess.
+
+    model(img1, img2) gives the distance of two image batches. For many comparisons, embed each image once with
+    embed() and compare the embeddings with pair() (row by row) or matrix() (all pairs).
+
+    Images are RGB tensors (B, 3, H, W) with values in [0, 1]. They are resized to 504 x 504, so a non-square image
+    is squashed; preprocess() gives 512 x 512. Inputs are moved to the model's device. The model is frozen (eval
+    mode, no parameter gradients) but stays differentiable in the input images, so it can be used as a loss.
+
+    Args:
+        lam: weight of the patch-position term (2.0, the released setting).
+        alpha: 1 compares the objects, 0 the surroundings (e.g. room layout); values in between mix the two.
+        device: where to put the model; None keeps it on the CPU (sips() picks CUDA when available).
+        grid: patches per side of the comparison grid (24, the released setting).
+    """
 
     def __init__(self, lam=LAM, alpha=ALPHA, device=None, grid=GRID):
         super().__init__()
@@ -117,15 +130,22 @@ class SIPS(nn.Module):
         return self.mu.device
 
     def tokens(self, x):
-        """(B, 1024, 36, 36) fp32 block-23 patch tokens (bf16 autocast on CUDA)."""
+        """DINOv2 ViT-L/14 block-23 patch tokens of [0, 1] images x (B, 3, H, W) -> (B, 1024, 36, 36) float32.
+        On CUDA the backbone runs in bfloat16 autocast, so GPU and CPU distances differ slightly (about 1e-3)."""
         x = self.prep(x.to(self.device))
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=x.is_cuda):
             f, = self.backbone.get_intermediate_layers(x, n=[LAYER], reshape=True)
         return f.float()
 
     def embed(self, x):
-        """{'z': (B, G*G, 256) unit patch features, 'm': (B, G*G) object fraction of each patch} of [0, 1] images.
-        Differentiable in x through z; the mask is a hard threshold."""
+        """Embedding of [0, 1] images x (B, 3, H, W) for pair() and matrix().
+
+        Returns a dict:
+            'z': (B, 576, 256) unit-norm patch features on the 24 x 24 grid, row-major.
+            'm': (B, 576) fraction of each patch covered by the object mask, in [0, 1].
+        Differentiable in x through 'z'; 'm' comes from a hard threshold and carries no gradient. One embedding
+        takes about 0.6 MB in float32 (half in float16).
+        """
         f = self.tokens(x)
         with torch.no_grad():
             logits = self.mask_head(f.detach())
@@ -136,20 +156,27 @@ class SIPS(nn.Module):
         return {'z': z, 'm': m}
 
     def mask(self, x, res=None):
-        """(B, 1, res, res) hard object mask the weights come from (res = the image's size by default)."""
+        """The hard object mask the patch weights come from: images x (B, 3, H, W) -> (B, 1, res, res) of 0 / 1.
+        res defaults to the image's height. Useful to check what alpha = 1 compares."""
         res = res or x.shape[-1]
         with torch.no_grad():
             logits = self.mask_head(self.tokens(x))
         return (F.interpolate(logits, size=(res, res), mode='bilinear') > 0).float()
 
     def pair(self, ea, eb, alpha=None, lam=None):
-        """(B,) distances between embeddings of matching rows (a side with batch 1 is broadcast)."""
+        """Distances between embeddings ea and eb (from embed()) row by row -> (B,).
+        A side with batch 1 is broadcast against the other. alpha and lam override the model's settings for
+        this call. Differentiable in the embeddings' 'z'."""
         return chamfer(ea['z'], ea['m'], eb['z'], eb['m'], alpha=self.alpha if alpha is None else alpha,
                        lam=self.lam if lam is None else lam, D2=self.D2, pos=self.pos)
 
     @torch.no_grad()
     def matrix(self, eq, ed, alpha=None, lam=None, chunk=128):
-        """(nq, nd) distances of every query embedding against every database embedding."""
+        """Distances of every query embedding against every database embedding -> (nq, nd), on eq's device.
+
+        eq and ed come from embed() and must be on the same device; the database is compared chunk images at a
+        time, which bounds memory. No gradients. Example: nearest = model.matrix(eq, ed).argmin(1).
+        """
         nq, nd = len(eq['z']), len(ed['z'])
         if kernel.available(ed['z']):   # the kernel reads fp16: convert the database once, not once per chunk
             eq, ed = ({**e, 'z': e['z'].half()} for e in (eq, ed))
@@ -161,19 +188,33 @@ class SIPS(nn.Module):
         return out
 
     def forward(self, img1, img2, alpha=None, lam=None):
+        """SIPS distance of [0, 1] image batches img1, img2 (B, 3, H, W) -> (B,); lower is more similar.
+        A batch of 1 is broadcast against the other side. alpha and lam override the model's settings."""
         return self.pair(self.embed(img1), self.embed(img2), alpha, lam)
 
 
 def preprocess(img, size=512):
-    """PIL image (or path) -> (1, 3, size, size) [0, 1] tensor, resized to a square."""
+    """PIL image or file path -> (1, 3, size, size) RGB tensor in [0, 1], resized (bicubic) to a square.
+    A non-square image is squashed, not cropped: crop it first if its aspect ratio matters."""
     if not isinstance(img, Image.Image):
         img = Image.open(img)
     return TF.to_tensor(img.convert('RGB').resize((size, size), Image.BICUBIC))[None]
 
 
 def sips(pretrained=True, lam=LAM, alpha=ALPHA, device=None):
-    """(model, preprocess). pretrained: DINOv2 weights from torch hub plus the bundled mask head and PCA basis
-    (SIPS trains nothing else). device defaults to CUDA when available."""
+    """Load SIPS. Returns (model, preprocess), like DreamSim's dreamsim().
+
+    Args:
+        pretrained: must be True. SIPS is defined by its pretrained parts: DINOv2 ViT-L/14 from torch.hub
+            (downloaded once, 1.1 GB, cached under torch.hub.get_dir()) plus the bundled mask head and PCA basis.
+        lam: weight of the patch-position term (2.0, the released setting).
+        alpha: 1 compares the objects (default), 0 the surroundings.
+        device: 'cuda', 'cpu', a torch.device, or None for CUDA when available.
+
+    Returns:
+        model: a frozen SIPS module (see SIPS).
+        preprocess: PIL image or path -> (1, 3, 512, 512) tensor in [0, 1].
+    """
     if not pretrained:
         raise ValueError('SIPS is defined by its pretrained parts; use pretrained=True')
     device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
